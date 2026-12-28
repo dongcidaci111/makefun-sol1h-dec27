@@ -1,17 +1,16 @@
 """Year-End Lantern Rotation (Dec 27): deterministic hourly-bar paper bot.
 
-Every three bars the seven Solana symbols are scored by a blend of 3h
-and 12h log-momentum, minus recent hourly volatility, plus a small
-bonus for a washed-out name (down over 24h) whose latest bar turned
-up.  The best three names clearing a small positive hurdle are held at
-about 20% of equity each; when nothing clears the hurdle, cash is the
-position.  A holding leaves on a 4% stop, a 4% take-profit, after
-twelve bars, or when its score fades to -0.001 or below outside the
-target list.  Late in the window a modest fallback position in the
-strongest name keeps the entry above the minimum-trade guardrail if
-the market never offered a qualifying name.  The bot reads no clock,
-environment or randomness, so identical bars always produce identical
-orders.
+Every four bars the seven Solana symbols are scored by 2h
+log-momentum plus a small bonus for a washed-out name (down over
+24h) whose latest bar turned up.  The best two names clearing a
+positive hurdle are held at about 25% of equity each; when nothing
+clears the hurdle, cash is the position.  A holding leaves on a 4%
+stop, a 4% take-profit, after forty-eight bars, or when its score
+fades to -0.001 or below outside the target list.  A fallback that
+counts filled trades, not submitted orders, buys several names at
+once if needed to keep the entry above the minimum-trade guardrail.
+The bot reads no clock, environment or randomness, so identical bars
+always produce identical orders.
 """
 
 import math
@@ -21,17 +20,17 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-REBALANCE_EVERY = 3        # bars between rotation checks (cash-heavy checks run any bar)
-TOP_N = 3                  # names held at once
-WEIGHT = 0.20
-ENTRY_HURDLE = 0.003
+REBALANCE_EVERY = 4        # bars between rotation checks
+TOP_N = 2                  # names held at once
+WEIGHT = 0.25
+ENTRY_HURDLE = 0.007
 EXIT_SCORE = -0.001
-VOL_PENALTY = 1.0
-DIP_BONUS = 0.02
+VOL_PENALTY = 0.0
+DIP_BONUS = 0.01
 DIP_24H = -0.02
 STOP_LOSS = 0.96
 TAKE_PROFIT = 1.04
-MAX_HOLD_BARS = 12
+MAX_HOLD_BARS = 48
 SLIPPAGE_BPS = 800
 MIN_NOTIONAL = 1_000_000
 GUARDRAIL_MIN_TRADES = 8
@@ -67,14 +66,13 @@ def volatility(series, window=24):
 
 def score(symbol):
     series = closes.get(symbol, [])
-    fast = log_ratio(series, 3)
-    slow = log_ratio(series, 12)
+    fast = log_ratio(series, 2)
     day = log_ratio(series, 24)
     last = log_ratio(series, 1)
     vol = volatility(series)
-    if fast is None or slow is None or day is None or last is None or vol is None:
+    if fast is None or day is None or last is None or vol is None:
         return None
-    value = 0.7 * fast + 0.2 * slow - VOL_PENALTY * vol
+    value = 0.5 * fast - VOL_PENALTY * vol
     if day < DIP_24H and last > 0:
         value += DIP_BONUS
     return value
@@ -139,10 +137,8 @@ def on_batch(state, batch):
     targets = [symbol for value, symbol in board[:TOP_N] if value > ENTRY_HURDLE]
 
     rotation_bar = trading_seq % REBALANCE_EVERY == 0
-    cash_heavy = state.cash > state.equity * CASH_HEAVY_RATIO and any(
-        symbol not in state.positions for symbol in targets)
 
-    if rotation_bar or cash_heavy:
+    if rotation_bar:
         for symbol in sorted(state.positions):
             if symbol in leaving:
                 continue
