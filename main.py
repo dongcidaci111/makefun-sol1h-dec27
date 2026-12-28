@@ -35,14 +35,16 @@ MAX_HOLD_BARS = 12
 SLIPPAGE_BPS = 800
 MIN_NOTIONAL = 1_000_000
 GUARDRAIL_MIN_TRADES = 8
-GUARDRAIL_START_SEQ = 30
-GUARDRAIL_WEIGHT = 0.10
+GUARDRAIL_START_SEQ = 20
+GUARDRAIL_WEIGHT = 0.07
+GUARDRAIL_MAX_NAMES = 3
 CASH_HEAVY_RATIO = 0.35
 MAX_ORDERS_PER_BATCH = 16
 
 closes = {}
 entry_seq = {}
 orders_sent = 0
+fills_done = 0
 
 
 def log_ratio(series, back):
@@ -106,7 +108,9 @@ def buy_order(state, symbol, fraction):
 
 
 def on_batch(state, batch):
-    global orders_sent
+    global orders_sent, fills_done
+    fills_done += sum(1 for fill in batch.get("fills", [])
+                      if fill.get("status") == "filled")
     for bar in batch["bars"]:
         closes.setdefault(bar["symbol"], []).append(int(bar["c"]))
     if state.warming_up:
@@ -157,14 +161,33 @@ def on_batch(state, batch):
                 entry_seq[symbol] = trading_seq
                 spent += order["notional_quote_units"]
 
-    if (trading_seq >= GUARDRAIL_START_SEQ
-            and orders_sent + len(orders) < GUARDRAIL_MIN_TRADES and board):
-        best = board[0][1]
-        if best not in state.positions and not orders:
-            order = buy_order(state, best, GUARDRAIL_WEIGHT)
+    # Guardrail: count filled trades, not submitted orders, and buy
+    # several names at once so a flat market still reaches the minimum
+    # trade count well inside the window.  Late on, churn the weakest
+    # holding if buys alone cannot close the gap.
+    if (trading_seq >= GUARDRAIL_START_SEQ and board
+            and fills_done + len(orders) < GUARDRAIL_MIN_TRADES
+            and not orders):
+        needed = GUARDRAIL_MIN_TRADES - fills_done
+        spent = 0
+        bought = 0
+        for _, symbol in board:
+            if bought >= min(GUARDRAIL_MAX_NAMES, needed):
+                break
+            if symbol in state.positions or symbol in leaving:
+                continue
+            order = buy_order(state, symbol, GUARDRAIL_WEIGHT)
+            if order and spent + order["notional_quote_units"] <= state.cash:
+                orders.append(order)
+                entry_seq[symbol] = trading_seq
+                spent += order["notional_quote_units"]
+                bought += 1
+        if not orders and trading_seq >= 40 and state.positions:
+            weakest = min(sorted(state.positions),
+                          key=lambda s: scores.get(s, 0.0))
+            order = sell_order(state, weakest)
             if order:
                 orders.append(order)
-                entry_seq[best] = trading_seq
 
     orders_sent += len(orders)
     return orders[:MAX_ORDERS_PER_BATCH]
